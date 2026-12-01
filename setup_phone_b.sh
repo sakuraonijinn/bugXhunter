@@ -4,6 +4,9 @@
 
 set -euo pipefail
 
+# config.json and the drop PSK file below contain live secrets.
+umask 077
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
@@ -29,14 +32,20 @@ python3 -c "import starlette; import uvicorn; import aiohttp; print('  OK: starl
 # ---------- Step 3: Generate PSK + config ----------
 echo "[3/8] Generating drop PSK and writing config..."
 PSK=$(python3 -c "import secrets; print(secrets.token_hex(32))")
-echo "  Generated PSK: $PSK"
+echo "  Generated a new drop PSK (kept in drop_psk.txt, mode 0600)."
 
+TOKEN=$(python3 -c "import secrets; print(secrets.token_hex(16))")
 cat > config.json <<EOF
 {
-  "token": "change-me-12345",
+  "token": "$TOKEN",
   "version": "1.0.0",
-  "host": "0.0.0.0",
+  "host": "127.0.0.1",
   "port": 7080,
+  "tls_cert": "",
+  "tls_key": "",
+  "allowed_origins": [],
+  "enable_frida_control": false,
+  "rate_limit_per_minute": 60,
   "vpn_enabled": false,
   "frida_host": "127.0.0.1",
   "frida_port": 27042,
@@ -44,10 +53,14 @@ cat > config.json <<EOF
   "drop_psk": "$PSK"
 }
 EOF
-echo "  config.json written."
+chmod 600 config.json
+echo "  config.json written (mode 0600)."
 
-# Export PSK for later use in this session
-export DROP_PSK="$PSK"
+# Keep the PSK in a protected file, not in argv or terminal history. The
+# C receiver and drop_audio both accept a path to this file.
+printf '%s\n' "$PSK" > drop_psk.txt
+chmod 600 drop_psk.txt
+export BUGXHUNTER_DROP_PSK_FILE="$SCRIPT_DIR/drop_psk.txt"
 
 # ---------- Step 4: Cross-compile bootstrapper ----------
 echo "[4/8] Cross-compiling bootstrapper for Phone C (arm64)..."
@@ -92,8 +105,8 @@ python3 -m bugxhunter.selfcheck 2>/dev/null | grep -E "FAIL|problems" | head -1 
 # ---------- Step 8: Print transmit command ----------
 echo "[8/8] Drop chain ready. Transmit command:"
 echo ""
-echo "  python3 -m bugxhunter.client.drop_audio --elf c/bootstrapper/bootstrapper.elf --psk $PSK"
+echo "  python3 -m bugxhunter.client.drop_audio --elf c/bootstrapper/bootstrapper.elf --psk-file $SCRIPT_DIR/drop_psk.txt"
 echo ""
 echo "=== Setup complete ==="
-echo "PSK:  $PSK"
+echo "PSK:  stored in $SCRIPT_DIR/drop_psk.txt (0600); do not paste it into logs."
 echo "File: c/bootstrapper/bootstrapper.elf"

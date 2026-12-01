@@ -23,9 +23,13 @@ GUIDE = {
     ),
     "roles": {
         SERVER: {
-            "runs": "python3 -m bugxhunter.server --host 0.0.0.0 --port 7080",
+            "runs": "python3 -m bugxhunter.server  # binds 127.0.0.1:7080",
             "needs": "Python 3.8+, starlette, uvicorn",
-            "exposes": "HTTP API on :7080, token-gated",
+            "exposes": (
+                "Loopback HTTP API on :7080, token-gated. For remote access "
+                "use --tls-cert/--tls-key; plaintext on a non-loopback host "
+                "needs an explicit --insecure."
+            ),
         },
         OPERATOR: {
             "runs": "SmartClient + frida CLI + ssh",
@@ -45,15 +49,21 @@ GUIDE = {
             "where": SERVER,
             "commands": [
                 "export AUTH_TOKEN=$(openssl rand -hex 16)",
-                "python3 -m bugxhunter.server --host 0.0.0.0 --port 7080",
+                "python3 -m bugxhunter.server  # 127.0.0.1:7080 by default",
+                "# remote access: append --tls-cert cert.pem --tls-key key.pem",
             ],
-            "expect": "Server binds :7080. AUTH_TOKEN gates everything but /health.",
+            "expect": (
+                "Server binds 127.0.0.1:7080. AUTH_TOKEN gates everything "
+                "but /health; requests are also rate-limited per IP."
+            ),
             "verify": "curl -s http://127.0.0.1:7080/health  ->  {\"ok\":true,...}",
             "note": (
                 "The server refuses to start with a placeholder token, so "
                 "there is no way to leave it open by accident. Set a real "
                 "one with AUTH_TOKEN, --token, or the token key in "
-                "config.json."
+                "config.json. It also refuses a plaintext non-loopback bind "
+                "unless --insecure is given; use TLS for remote access. CORS "
+                "is off unless exact origins are allowlisted."
             ),
         },
         {
@@ -65,9 +75,19 @@ GUIDE = {
                 "ls -l /data/local/tmp/frida-server",
                 "adb push frida-server /data/local/tmp/frida-server",
                 "adb shell chmod 755 /data/local/tmp/frida-server",
+                "# Verify every downloaded binary before using it:",
+                "sha256sum frida-server   # compare with Frida's published release SHA-256",
             ],
-            "expect": "Binary present and executable.",
+            "expect": "Binary present, executable and checksum-verified.",
             "verify": "adb shell /data/local/tmp/frida-server --version",
+            "note": (
+                "Never run a downloaded frida-server, Gadget or installer "
+                "without checking its SHA-256 against the value published by "
+                "the upstream release. For Gadget, set gadget_expected_sha256 "
+                "in config.json (a {abi: hexdigest} map or a hash file); the "
+                "tool refuses to inject a binary with no expectation or a "
+                "mismatch."
+            ),
         },
         {
             "step": 3,
@@ -418,7 +438,11 @@ GUIDE = {
             "install": [
                 "termux-setup-storage",
                 "pkg install wget",
-                "wget -O install-nethunter-termux https://offs.ec/2MceZWr",
+                "# Fetch the installer from its canonical upstream, not a short URL",
+                "wget -O install-nethunter-termux https://raw.githubusercontent.com/offensive-security/kali-nethunter/master/install-nethunter-termux",
+                "# Verify the download before running it: compare sha256sum against",
+                "# the value published in the upstream repository's release notes.",
+                "sha256sum install-nethunter-termux",
                 "chmod +x install-nethunter-termux",
                 "./install-nethunter-termux",
                 "# the toolset, this is the big download",
@@ -436,7 +460,7 @@ GUIDE = {
             "run": [
                 "export AUTH_TOKEN=your-token",
                 "# in native Termux, so termux API and posture checks work",
-                "python3 -m bugxhunter.server --host 0.0.0.0 --port 7080",
+                "python3 -m bugxhunter.server  # loopback; add TLS flags to expose",
             ],
             "why_not_in_the_proot": [
                 "The server is pure Python. PRoot exists to provide a "
@@ -504,8 +528,8 @@ GUIDE = {
             "run": [
                 "export AUTH_TOKEN=your-token",
                 "# frida_host points at the target, not at the VM",
-                "python3 -m bugxhunter.server --host 0.0.0.0 --port 7080 \\",
-                "  --frida-host 10.0.0.42",
+                "python3 -m bugxhunter.server --tls-cert cert.pem \\",
+                "  --tls-key key.pem --frida-host 10.0.0.42",
             ],
             "caveats": [
                 "A frida-server cannot run inside PRoot: PRoot already holds "
@@ -517,9 +541,9 @@ GUIDE = {
                 "pm and getprop are absent from a bare guest, so the "
                 "root, bootloader and encryption checks degrade. Bind "
                 "/system and /property to get them working.",
-                "Network syscalls pass through unharmed, so binding "
-                "0.0.0.0:7080 and making outbound requests both work "
-                "normally.",
+                "Network syscalls pass through unharmed, so binding a "
+                "listening socket (loopback by default; TLS for remote "
+                "access) and making outbound requests both work normally.",
                 "Everything runs slower under ptrace. Lower the scanner "
                 "timeout rather than letting probes pile up.",
             ],
@@ -537,7 +561,11 @@ GUIDE = {
             "POST /hooks/run",
             "GET /vpn", "POST /vpn", "GET /termux",
         ],
-        "hidden": ["GET /bugSteps"],
+        "hidden": [
+            "GET /bugSteps",
+            "POST /frida/control (only when enable_frida_control is true; "
+            "named actions START_FRIDA/STOP_FRIDA/STATUS only)",
+        ],
     },
     "troubleshooting": [
         {

@@ -75,12 +75,20 @@
   function clearLog() { log.innerHTML = ''; }
   function clearInput(id) { document.getElementById(id).value = ''; }
 
+  // Injected by the server from the validated X-Auth-Token header.
+  const TOKEN = __BUGXHUNTER_TOKEN__;
+  function api(path, options = {}) {
+    const headers = Object.assign({}, options.headers || {});
+    headers['X-Auth-Token'] = TOKEN;
+    return fetch(path, Object.assign({}, options, { headers }));
+  }
+
   async function send() {
     const target = document.getElementById('target').value;
     const script = document.getElementById('script').value;
     append('> execute ' + target + ' ' + script + '\n', 'err');
     try {
-      const res = await fetch('/frida/script', {
+      const res = await api('/frida/script', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target, script })
@@ -95,7 +103,7 @@
   async function start() {
     append('> start\n');
     try {
-      const res = await fetch('/frida/start', { method: 'POST' });
+      const res = await api('/frida/start', { method: 'POST' });
       append((await res.json()).reason || 'started\n');
     } catch (e) { append('error: ' + e + '\n', 'err'); }
   }
@@ -103,7 +111,7 @@
   async function stop() {
     append('> stop\n');
     try {
-      const res = await fetch('/frida/stop', { method: 'POST' });
+      const res = await api('/frida/stop', { method: 'POST' });
       append((await res.json()).reason || 'stopped\n');
     } catch (e) { append('error: ' + e + '\n', 'err'); }
   }
@@ -111,7 +119,7 @@
   async function loadDevices() {
     append('> devices\n');
     try {
-      const res = await fetch('/frida/devices');
+      const res = await api('/frida/devices');
       const data = await res.json();
       append(JSON.stringify(data.devices, null, 2) + '\n');
     } catch (e) { append('error: ' + e + '\n', 'err'); }
@@ -120,7 +128,7 @@
   async function loadProcesses() {
     append('> processes\n');
     try {
-      const res = await fetch('/frida/processes');
+      const res = await api('/frida/processes');
       const data = await res.json();
       append(JSON.stringify(data.processes, null, 2) + '\n');
     } catch (e) { append('error: ' + e + '\n', 'err'); }

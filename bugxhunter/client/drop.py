@@ -22,11 +22,14 @@ possible and not.
 import hashlib
 import io
 import os
+import shlex
 import shutil
 import subprocess
 import tarfile
 import tempfile
 from typing import Dict, List, Optional
+
+from .reverse_ssh import host_key_args
 
 # The whole package is bundled, not just the client subtree, so the
 # relative imports inside it keep working. The client half of the
@@ -57,14 +60,29 @@ exec python3 -m bugxhunter.client "$@"
 """
 
 
+def _quote_remote_path(path: str) -> str:
+    """Quote a path for the remote shell without disabling '~' expansion."""
+    if path == "~":
+        return "~"
+    if path.startswith("~/"):
+        return "~/" + shlex.quote(path[2:])
+    return shlex.quote(path)
+
+
 class Dropper:
     """Build and deliver the agent bundle."""
 
-    def __init__(self, client_dir: str = None, hooks_dir: str = None):
-        here = os.path.dirname(os.path.abspath(__file__))
-        self.client_dir = client_dir or here
+    def __init__(self, client_dir: str = None, hooks_dir: str = None,
+                 known_hosts: str = None):
+        # An explicit client_dir must drive the package root too; deriving it
+        # from __file__ made test/custom bundles silently use the installed
+        # package instead of the directory the caller asked for.
+        here = os.path.dirname(os.path.abspath(client_dir or __file__))
+        self.client_dir = here
         self.package_dir = os.path.dirname(here)
         self.hooks_dir = hooks_dir or os.path.join(self.package_dir, "hooks")
+        # Host keys are always checked; see reverse_ssh.host_key_args.
+        self.known_hosts = known_hosts
 
     # ------------------------------------------------------------------
     # Bundle
@@ -135,9 +153,16 @@ class Dropper:
         if not scp:
             return {"ok": False, "reason": "scp is not available"}
 
+        # Quote the destination exactly once for the remote shell. Every
+        # local argument still goes through an argv list, never a shell
+        # command string.
+        quoted_dest = _quote_remote_path(dest_dir)
+        quoted_hooks = _quote_remote_path(
+            dest_dir.rstrip("/") + "/bugxhunter/hooks")
+
         # Make sure the destination exists first.
         prep = self._ssh(host, user, port, key,
-                          "mkdir -p {}".format(dest_dir), timeout=30)
+                         "mkdir -p {}".format(quoted_dest), timeout=30)
         if not prep.get("ok"):
             return {"ok": False, "reason": "could not create {}: {}".format(
                 dest_dir, (prep.get("stderr") or "").strip()[:200])}
@@ -145,11 +170,10 @@ class Dropper:
         argv = [scp]
         if key:
             argv.extend(["-i", key])
-        argv.extend(["-P", str(port),
-                     "-o", "StrictHostKeyChecking=no",
-                     "-o", "UserKnownHostsFile=/dev/null",
-                     "-o", "LogLevel=ERROR",
-                     archive, "{}@{}:{}".format(user, host, dest_dir)])
+        argv.extend(["-P", str(port)])
+        argv.extend(host_key_args(self.known_hosts))
+        argv.extend(["-o", "LogLevel=ERROR",
+                     archive, "{}@{}:{}".format(user, host, quoted_dest)])
         try:
             proc = subprocess.run(argv, capture_output=True, text=True,
                                   timeout=timeout)
@@ -165,7 +189,7 @@ class Dropper:
         unpack = self._ssh(
             host, user, port, key,
             "cd {d} && tar xzf xbug-agent.tar.gz && chmod +x run.sh && "
-            "ls -1 bugxhunter/hooks/ 2>/dev/null | wc -l".format(d=dest_dir),
+            "ls -1 bugxhunter/hooks/ 2>/dev/null | wc -l".format(d=quoted_dest),
             timeout=60)
         if not unpack.get("ok"):
             return {"ok": False, "reason": "deployed but unpack failed: {}".format(
@@ -176,9 +200,9 @@ class Dropper:
         # Verify the hook hash on the target matches ours.
         remote_hash = self._ssh(
             host, user, port, key,
-            "cd {d}/bugxhunter/hooks 2>/dev/null && for f in *.js; do "
+            "cd {d} 2>/dev/null && for f in *.js; do "
             "printf '%s %s\\n' \"$f\" \"$(sha256sum \"$f\" | cut -d' ' -f1)\"; "
-            "done | sha256sum | cut -d' ' -f1".format(d=dest_dir),
+            "done | sha256sum | cut -d' ' -f1".format(d=quoted_hooks),
             timeout=60)
         remote_version = (remote_hash.get("stdout") or "").strip()
 
@@ -200,10 +224,9 @@ class Dropper:
         argv = [ssh]
         if key:
             argv.extend(["-i", key])
+        argv.extend(["-p", str(port)])
+        argv.extend(host_key_args(self.known_hosts))
         argv.extend([
-            "-p", str(port),
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
             "-o", "ConnectTimeout=10",
             "-o", "BatchMode=yes",

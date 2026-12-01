@@ -7,6 +7,7 @@ you own or are authorised to test.
 
 import re
 
+from ..config import config as app_config
 from ..http import Fetcher
 
 # SQL error fingerprints from common databases / drivers.
@@ -46,8 +47,11 @@ LFI_PROBE = [
 class VulnScanner:
     """Differential vulnerability probes."""
 
-    def __init__(self, net=None):
-        self.net = net or Fetcher()
+    def __init__(self, net=None, config=None):
+        # TLS verification is on unless insecure_tls is explicitly set in
+        # config (or an explicitly configured Fetcher is injected).
+        cfg = config or app_config
+        self.net = net or Fetcher(verify_tls=not cfg.insecure_tls)
 
     def _sql_error(self, body):
         for pattern in SQL_ERROR_PATTERNS:

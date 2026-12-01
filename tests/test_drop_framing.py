@@ -5,6 +5,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from bugxhunter.drop.framing import (
     Frame, encode_frame, decode_frame, crc8, crc16,
     frame_to_pulses, pulses_to_bytes, PREAMBLE, POSTAMBLE,
+    PREAMBLE_BITS, POSTAMBLE_BITS,
 )
 
 
@@ -57,3 +58,36 @@ def test_pulses_roundtrip():
     assert len(body) % 8 == 0
     recovered = pulses_to_bytes(pulses)
     assert recovered == enc
+
+
+def test_pulses_align_to_receiver_symbol_windows():
+    """Emitter sync markers must occupy whole 10 ms receiver windows."""
+    enc = encode_frame(Frame(version=1, drop_id=7, payload=b"ab", crc_bits=16))
+    symbol = 10.0
+    pulses = frame_to_pulses(enc, symbol_ms=symbol)
+    assert len(pulses) == (len(PREAMBLE_BITS) + len(enc) + len(POSTAMBLE_BITS)) * 8
+    expected_preamble = [
+        symbol if (PREAMBLE_BITS[i // 8] >> (7 - (i % 8))) & 1 else 0.0
+        for i in range(len(PREAMBLE_BITS) * 8)
+    ]
+    assert pulses[:len(expected_preamble)] == expected_preamble
+    assert pulses[-len(POSTAMBLE_BITS) * 8:] == [symbol] * (len(POSTAMBLE_BITS) * 8)
+    assert pulses_to_bytes(pulses, symbol_ms=symbol) == enc
+
+
+if __name__ == "__main__":
+    # The setup scripts invoke these files directly. Run every test_* here
+    # so "Running tests..." is a real check rather than a silent exit 0.
+    import sys as _sys
+    _failed = 0
+    for _name, _fn in sorted(list(globals().items())):
+        if _name.startswith("test_") and callable(_fn):
+            try:
+                _fn()
+                print("ok   " + _name)
+            except Exception as _exc:
+                _failed += 1
+                print("FAIL {}: {}".format(_name, _exc))
+    print("{} test(s), {} failed".format(
+        len([n for n in globals() if n.startswith("test_")]), _failed))
+    _sys.exit(1 if _failed else 0)

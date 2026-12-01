@@ -4,21 +4,44 @@ on:
   push:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   build_apk:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Clone bugXhunter Repo
+      - name: Verify native source comes from this checked-out tree
         run: |
-          git clone https://github.com/sakuraonijinn/bugXhunter.git bugxhunter-src
-          echo "C source available at: $(pwd)/bugxhunter-src/c/receiver/audio_receiver.c"
-          ls -la xbug-receiver/ 2>/dev/null || echo "xbug-receiver NOT found at root"
+          set -euo pipefail
+          # Build only source that is committed in THIS repository. A
+          # separate mutable clone could inject arbitrary native code into
+          # the APK, so it is deliberately not used.
+          REPO_ROOT=$(git -C "$GITHUB_WORKSPACE" rev-parse --show-toplevel)
+          SRC="$REPO_ROOT/c/receiver/audio_receiver.c"
+          if [ ! -f "$SRC" ]; then
+            # The workflow may live in a nested subdirectory checkout.
+            ROOT_UP=$(git -C "$GITHUB_WORKSPACE/.." rev-parse --show-toplevel 2>/dev/null || true)
+            if [ -n "$ROOT_UP" ] && [ -f "$ROOT_UP/c/receiver/audio_receiver.c" ]; then
+              REPO_ROOT="$ROOT_UP"
+              SRC="$ROOT_UP/c/receiver/audio_receiver.c"
+            fi
+          fi
+          if [ ! -f "$SRC" ]; then
+            echo "Native source c/receiver/audio_receiver.c is not in the checked-out tree" >&2
+            exit 1
+          fi
+          # Fail if the file is not tracked by this repository.
+          git -C "$REPO_ROOT" ls-files --error-unmatch c/receiver/audio_receiver.c >/dev/null
+          echo "REPO_ROOT=$REPO_ROOT" >> "$GITHUB_ENV"
+          echo "NATIVE_SRC=$SRC" >> "$GITHUB_ENV"
+          echo "Building native source from checked-out tree: $SRC"
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           java-version: '17'
           distribution: 'temurin'
@@ -39,26 +62,44 @@ jobs:
           fi
 
       - name: Generate Keystore
+        env:
+          # Provided as a CI secret/variable, never a fixed password in the
+          # workflow. A missing secret generates an ephemeral password for
+          # this run instead of falling back to a known value like "android".
+          KS_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS_VAR: ${{ vars.KEYSTORE_ALIAS }}
         run: |
+          set -euo pipefail
+          KS_PASS="$KS_PASSWORD"
+          KS_ALIAS="${KS_ALIAS_VAR:-my-alias}"
+          if [ -z "$KS_PASS" ]; then
+            echo "::warning::KEYSTORE_PASSWORD secret is not set; using an ephemeral random password"
+            KS_PASS="$(openssl rand -hex 24)"
+          fi
+          echo "::add-mask::$KS_PASS"
+          echo "KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
           keytool -genkey -v -keystore my-release-key.keystore \
-          -alias my-alias -keyalg RSA -keysize 2048 -validity 10000 \
-          -storepass android -keypass android \
-          -dname "CN=Android Debug, O=Android, C=US"
+            -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$KS_PASS" -keypass "$KS_PASS" \
+            -dname "CN=Android Debug, O=Android, C=US"
 
       - name: Build Native Binary (audio_receiver)
         run: |
+          set -euo pipefail
           NDK=$ANDROID_HOME/ndk/25.1.8937393
           if [ ! -d "$NDK" ]; then
             NDK=$(find $ANDROID_HOME/ndk -maxdepth 1 -type d 2>/dev/null | sort -V | tail -n 1)
           fi
           echo "Using NDK: $NDK"
-          mkdir -p $GITHUB_WORKSPACE/xbug-receiver/app/src/main/assets
+          ASSETS="$GITHUB_WORKSPACE/xbug-receiver/app/src/main/assets"
+          mkdir -p "$ASSETS"
           $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang \
-            -O2 -o $GITHUB_WORKSPACE/xbug-receiver/app/src/main/assets/audio_receiver \
-            $GITHUB_WORKSPACE/bugxhunter-src/c/receiver/audio_receiver.c \
+            -O2 -o "$ASSETS/audio_receiver" \
+            "$NATIVE_SRC" \
             -lm -llog
-          echo "Native binary built"
-          chmod +x $GITHUB_WORKSPACE/xbug-receiver/app/src/main/assets/audio_receiver
+          echo "Native binary built from $NATIVE_SRC"
+          chmod +x "$ASSETS/audio_receiver"
 
       - name: Build APK
         run: |
@@ -71,13 +112,14 @@ jobs:
             if [ ! -f "gradle-8.7-bin.zip" ]; then
               wget -q https://services.gradle.org/distributions/gradle-8.7-bin.zip || curl -sL -o gradle-8.7-bin.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
             fi
+            echo "544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d  gradle-8.7-bin.zip" | sha256sum -c -
             unzip -q gradle-8.7-bin.zip
             export PATH=/tmp/gradle/gradle-8.7/bin:$PATH
             cd "$APP_DIR"
             gradle wrapper 2>&1
           fi
           chmod +x gradlew 2>/dev/null || true
-          
+
           echo "=== Running Gradle build ==="
           if [ -f "gradlew" ]; then
             ./gradlew assembleDebug --no-daemon 2>&1 | tail -30
@@ -98,6 +140,7 @@ jobs:
 
       - name: Sign APK
         run: |
+          set -euo pipefail
           UNSIGNED=$(find xbug-receiver/app/build/outputs/apk/debug -name "*-debug.apk" ! -name "*-signed.apk" -o -name "*-unsigned.apk" 2>/dev/null | head -1)
           if [ -z "$UNSIGNED" ]; then
             UNSIGNED=$(find . -name "*.apk" ! -name "*-signed.apk" 2>/dev/null | head -1)
@@ -110,13 +153,13 @@ jobs:
           fi
           apksigner sign \
             --ks my-release-key.keystore \
-            --ks-pass pass:android \
-            --ks-key-alias my-alias \
+            --ks-pass "pass:$KS_PASS" \
+            --ks-key-alias "$KS_ALIAS" \
             --out signed.apk \
             "$UNSIGNED"
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: MinimalReceiverAPK
           path: signed.apk

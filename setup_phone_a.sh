@@ -4,6 +4,9 @@
 
 set -euo pipefail
 
+# Secrets are written to disk below. Never leave them world-readable.
+umask 077
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
@@ -23,21 +26,27 @@ python3 -c "import starlette; import uvicorn; import aiohttp; print('  OK: starl
 # ---------- Step 3: Generate token + config ----------
 echo "[3/8] Generating auth token and writing config..."
 TOKEN=$(python3 -c "import secrets; print(secrets.token_hex(16))")
-echo "  Generated token: $TOKEN"
+echo "  Generated a new auth token (kept in config.json, mode 0600)."
 
 cat > config.json <<EOF
 {
   "token": "$TOKEN",
   "version": "1.0.0",
-  "host": "0.0.0.0",
+  "host": "127.0.0.1",
   "port": 7080,
+  "tls_cert": "",
+  "tls_key": "",
+  "allowed_origins": [],
+  "enable_frida_control": false,
+  "rate_limit_per_minute": 60,
   "vpn_enabled": false,
   "frida_host": "127.0.0.1",
   "frida_port": 27042,
   "frida_server_path": "/data/local/tmp/frida-server"
 }
 EOF
-echo "  config.json written."
+chmod 600 config.json
+echo "  config.json written (mode 0600)."
 
 # ---------- Step 4: Build C components ----------
 echo "[4/8] Building C components..."
@@ -69,9 +78,14 @@ python3 -m bugxhunter.selfcheck 2>/dev/null | grep -E "FAIL|problems" | head -1 
 # ---------- Step 7: Start server ----------
 echo "[7/8] Starting bugXhunter server..."
 export AUTH_TOKEN="$TOKEN"
-nohup python3 -m bugxhunter.server \
-    --host 0.0.0.0 \
-    --port 7080 \
+# Loopback by default. To expose the API, pass TLS via BUGX_TLS_CERT and
+# BUGX_TLS_KEY: the server refuses a plaintext non-loopback bind.
+TLS_ARGS=""
+if [[ -n "${BUGX_TLS_CERT:-}" && -n "${BUGX_TLS_KEY:-}" ]]; then
+    TLS_ARGS="--tls-cert $BUGX_TLS_CERT --tls-key $BUGX_TLS_KEY"
+fi
+# shellcheck disable=SC2086
+nohup python3 -m bugxhunter.server $TLS_ARGS \
     >"$SCRIPT_DIR/phone_a.log" 2>&1 &
 PID=$!
 echo "  Server PID: $PID"
@@ -85,6 +99,6 @@ curl -sf http://127.0.0.1:7080/health && echo "" || { echo "ERROR: server did no
 echo "  Health check passed."
 echo ""
 echo "=== Setup complete ==="
-echo "Token: $TOKEN"
+echo "Token: stored in $SCRIPT_DIR/config.json (0600); do not paste it into logs."
 echo "Log:  $SCRIPT_DIR/phone_a.log"
 echo "Stop: kill $PID"

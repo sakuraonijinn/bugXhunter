@@ -27,14 +27,19 @@ The pipeline:
     adb install install it
 """
 
+import hashlib
 import json
 import lzma
 import os
+import re
+import secrets
 import shutil
 import subprocess
 import tempfile
 import urllib.request
 from typing import Dict, List, Optional
+
+from ..config import config as app_config
 
 # Frida's Android gadget is published per ABI, and the release names
 # are not the Android ABI names: "arm64", not "arm64-v8a".
@@ -54,6 +59,49 @@ class GadgetError(RuntimeError):
     """A step of the pipeline failed. The message says why."""
 
 
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _expected_hashes(source) -> Dict[str, str]:
+    """Normalize gadget SHA-256 expectations from a dict or a file path.
+
+    The file may be JSON ({"arm64": "hex..."}) or plain lines of
+    "abi hexdigest". An entry is used only if it is a full 64-hex digest;
+    a truncated or malformed value is treated as no expectation at all.
+    """
+    if not source:
+        return {}
+    if isinstance(source, dict):
+        raw = {str(k).strip(): str(v).strip() for k, v in source.items()}
+    else:
+        path = os.path.expanduser(str(source))
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError as exc:
+            raise GadgetError("cannot read gadget hash file {}: {}".format(path, exc))
+        try:
+            parsed = json.loads(text)
+            if not isinstance(parsed, dict):
+                raise ValueError("not an object")
+            raw = {str(k).strip(): str(v).strip() for k, v in parsed.items()}
+        except (json.JSONDecodeError, ValueError):
+            raw = {}
+            for line in text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2:
+                    raw[parts[0].strip()] = parts[1].strip()
+    result = {}
+    for abi, digest in raw.items():
+        if not _HEX64.match(digest):
+            raise GadgetError("invalid SHA-256 for gadget ABI {}: {}".format(abi, digest))
+        result[abi.lower()] = digest.lower()
+    return result
+
+
 def _run(argv, timeout=300, cwd=None, env=None):
     """Run a command and return (returncode, stdout, stderr)."""
     try:
@@ -71,7 +119,8 @@ class GadgetTool:
     """Build an instrumented APK that Frida can talk to without root."""
 
     def __init__(self, workdir: str = None, timeout: int = 300,
-                 aapt: str = None):
+                 aapt: str = None, expected_sha256=None,
+                 keystore_password: str = None):
         self.workdir = workdir or tempfile.mkdtemp(prefix="xbug-gadget-")
         self.timeout = timeout
         self.keystore = os.path.join(self.workdir, "debug.keystore")
@@ -79,6 +128,23 @@ class GadgetTool:
         # device. An explicit aapt2 is passed through so the pipeline
         # works on whatever architecture the operator is on.
         self.aapt = aapt
+        # Fail closed on downloads: no expectation means no use.
+        self.expected_sha256_source = (expected_sha256
+                                       if expected_sha256 is not None
+                                       else app_config.gadget_expected_sha256)
+        self.keystore_password = keystore_password
+        self.generated_password = None
+
+    def expected_hashes(self) -> Dict[str, str]:
+        return _expected_hashes(self.expected_sha256_source)
+
+    @staticmethod
+    def sha256_file(path: str) -> str:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
 
     # ------------------------------------------------------------------
     # Host requirements
@@ -123,15 +189,24 @@ class GadgetTool:
                 "{v}/frida-gadget-{v}-android-{abi}.so.xz").format(v=version, abi=abi)
 
     def fetch_gadget(self, version: str, abi: str) -> str:
-        """Download the gadget for an ABI and return the path to the .so.
+        """Download, verify and return the path to the gadget library.
 
-        The release asset is xz compressed, so it is decompressed on the
-        way in. The APK needs the raw library.
+        The asset is xz compressed; it is decompressed on the way in and
+        its SHA-256 is checked against the configured expectation before
+        it is used. No configured hash means no use of the binary.
         """
         if abi not in ABIS:
             raise GadgetError("unsupported ABI: {}".format(abi))
+        expected = self.expected_hashes().get(abi)
+        if not expected:
+            raise GadgetError(
+                "no expected SHA-256 for gadget ABI {}. Set "
+                "gadget_expected_sha256 in config.json (a dict or hash "
+                "file) before building.".format(abi))
+
         dest = os.path.join(self.workdir, "{}-{}".format(abi, GADGET_LIBRARY))
         if os.path.isfile(dest):
+            self._verify_digest(dest, expected, abi)
             return dest
 
         url = self.gadget_url(version, abi)
@@ -152,7 +227,21 @@ class GadgetTool:
 
         with open(dest, "wb") as handle:
             handle.write(raw)
+        # Verify the decompressed bytes that will actually be injected.
+        try:
+            self._verify_digest(dest, expected, abi)
+        except GadgetError:
+            os.unlink(dest)
+            raise
         return dest
+
+    def _verify_digest(self, path: str, expected: str, abi: str) -> None:
+        actual = self.sha256_file(path)
+        if not secrets.compare_digest(actual, expected.lower()):
+            raise GadgetError(
+                "SHA-256 mismatch for gadget ABI {}: expected {}, got {}. "
+                "Refusing to inject an unverified binary.".format(
+                    abi, expected, actual))
 
     # ------------------------------------------------------------------
     # Configuration
@@ -179,10 +268,30 @@ class GadgetTool:
     # ------------------------------------------------------------------
     # Signing
     # ------------------------------------------------------------------
-    def ensure_keystore(self, password: str = "android") -> str:
-        """Create the debug keystore if it is not there already."""
+    def _resolve_password(self, password: str = None):
+        """Return (password, source). Never use a hard-coded default."""
+        if password:
+            return password, "explicit"
+        if self.generated_password:
+            # Kept from the keytool step so sign() can report it once.
+            return self.generated_password, "generated"
+        if self.keystore_password:
+            return self.keystore_password, "configured"
+        if os.path.isfile(self.keystore):
+            raise GadgetError(
+                "a keystore already exists at {} but no password was "
+                "provided. Pass an explicit keystore password.".format(
+                    self.keystore))
+        generated = secrets.token_urlsafe(24)
+        self.keystore_password = generated
+        self.generated_password = generated
+        return generated, "generated"
+
+    def ensure_keystore(self, password: str = None) -> str:
+        """Create the keystore if needed, with an explicit or random password."""
         if os.path.isfile(self.keystore):
             return self.keystore
+        password, _ = self._resolve_password(password)
         if not shutil.which("keytool"):
             raise GadgetError("keytool is needed to create the debug keystore")
         code, _, err = _run([
@@ -197,9 +306,14 @@ class GadgetTool:
             raise GadgetError("keytool failed: " + err.strip()[:300])
         return self.keystore
 
-    def sign(self, apk: str, password: str = "android") -> dict:
-        """Sign the APK, preferring a v2/v3 signature."""
+    def sign(self, apk: str, password: str = None) -> dict:
+        """Sign the APK, preferring a v2/v3 signature.
+
+        The password is reported in the result so an operator can re-sign
+        later. A generated password is printed in the CLI output once.
+        """
         keystore = self.ensure_keystore(password)
+        password, source = self._resolve_password(password)
         signed = apk[:-4] + "-signed.apk" if apk.endswith(".apk") else apk + "-signed.apk"
 
         if shutil.which("apksigner"):
@@ -212,7 +326,12 @@ class GadgetTool:
             ], timeout=120)
             if code != 0:
                 raise GadgetError("apksigner failed: " + err.strip()[:300])
-            return {"signed": signed, "scheme": "v2/v3"}
+            result = {"signed": signed, "scheme": "v2/v3",
+                      "password_source": source}
+            if source == "generated":
+                # Report the random password so the APK can be re-signed.
+                result["generated_password"] = password
+            return result
 
         if shutil.which("jarsigner"):
             code, _, err = _run([
@@ -222,13 +341,17 @@ class GadgetTool:
             ], timeout=120)
             if code != 0:
                 raise GadgetError("jarsigner failed: " + err.strip()[:300])
-            return {
+            result = {
                 "signed": signed,
                 "scheme": "v1",
+                "password_source": source,
                 "note": ("signed with jarsigner, which is a v1 signature. "
                          "Some devices and some apps will not accept it; "
                          "install apksigner for a v2/v3 signature."),
             }
+            if source == "generated":
+                result["generated_password"] = password
+            return result
 
         raise GadgetError("neither apksigner nor jarsigner is installed")
 
@@ -307,7 +430,7 @@ class GadgetTool:
         signed = self.sign(aligned)
         steps.append("signed ({})".format(signed["scheme"]))
 
-        return {
+        result = {
             "ok": True,
             "apk": signed["signed"],
             "abi": abi,
@@ -317,6 +440,11 @@ class GadgetTool:
             "steps": steps,
             "note": signed.get("note", ""),
         }
+        if "generated_password" in signed:
+            # Report once so the operator can re-sign after rebuilding.
+            result["generated_password"] = signed["generated_password"]
+            result["password_source"] = "generated"
+        return result
 
     @staticmethod
     def _patch_manifest(path: str) -> bool:

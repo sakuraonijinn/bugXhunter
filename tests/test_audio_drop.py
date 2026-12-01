@@ -59,3 +59,21 @@ def test_encrypt_decrypt_vectors():
     assert blob[:8] == nonce
     out = decrypt(blob, psk)
     assert out == pt
+
+
+if __name__ == "__main__":
+    # The setup scripts invoke these files directly. Run every test_* here
+    # so "Running tests..." is a real check rather than a silent exit 0.
+    import sys as _sys
+    _failed = 0
+    for _name, _fn in sorted(list(globals().items())):
+        if _name.startswith("test_") and callable(_fn):
+            try:
+                _fn()
+                print("ok   " + _name)
+            except Exception as _exc:
+                _failed += 1
+                print("FAIL {}: {}".format(_name, _exc))
+    print("{} test(s), {} failed".format(
+        len([n for n in globals() if n.startswith("test_")]), _failed))
+    _sys.exit(1 if _failed else 0)

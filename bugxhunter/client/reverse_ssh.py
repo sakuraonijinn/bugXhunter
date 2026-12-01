@@ -19,19 +19,64 @@ import tempfile
 import time
 
 
+def host_key_args(known_hosts=None, strict=None):
+    """Return ssh/scp options that always verify the server host key.
+
+    The known-hosts path comes from the explicit argument, then config or
+    the environment. StrictHostKeyChecking is 'yes' when a known_hosts
+    file exists, otherwise 'accept-new' for first use: the key is pinned
+    on that first connection and checked on every later one. It is never
+    'no', and UserKnownHostsFile is never /dev/null.
+    """
+    if not known_hosts:
+        from ..config import config as app_config
+        known_hosts = (os.environ.get("BUGXHUNTER_SSH_KNOWN_HOSTS")
+                       or os.environ.get("SSH_KNOWN_HOSTS")
+                       or app_config.ssh_known_hosts)
+    path = os.path.expanduser(known_hosts or "~/.ssh/known_hosts")
+    mode = strict or ("yes" if os.path.isfile(path) else "accept-new")
+    if mode not in ("yes", "accept-new"):
+        raise ValueError("StrictHostKeyChecking must be yes or accept-new")
+    if mode == "accept-new":
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+    return ["-o", "UserKnownHostsFile=" + path,
+            "-o", "StrictHostKeyChecking=" + mode]
+
+
+def _insert_forward(args, spec):
+    """Insert a -R forward before the destination argument."""
+    args[-1:-1] = ["-R", spec]
+    return args
+
+
 class ReverseSSH:
     """Manage a reverse SSH tunnel from the target to the operator host."""
 
     def __init__(self, host, port=22, user=None, key=None,
-                 password=None, proxy_command=None):
+                 password=None, proxy_command=None, known_hosts=None):
         self.host = host
         self.port = port
         self.user = user or "operator"
         self.key = key
         self.password = password
         self.proxy_command = proxy_command
+        self.known_hosts = known_hosts
         self._proc = None
         self._tunnels = []
+        self._password_file = None
+
+    def _sshpass_prefix(self):
+        """sshpass reads the password from a 0600 file, never from argv."""
+        if not self.password or not shutil.which("sshpass"):
+            return []
+        if self._password_file is None:
+            fd, self._password_file = tempfile.mkstemp(prefix="xbug-ssh-")
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(self.password)
+        return ["sshpass", "-f", self._password_file]
 
     # ------------------------------------------------------------------
     # Connection
@@ -40,20 +85,20 @@ class ReverseSSH:
         args = ["ssh"]
         if self.key:
             args.extend(["-i", self.key])
-        if self.password:
-            # Use sshpass if available, else fall back to key-only.
-            if shutil.which("sshpass"):
-                args = ["sshpass", "-p", self.password] + args
+        # A password in argv is visible to every local user via ps.
+        prefix = self._sshpass_prefix()
+        if prefix:
+            args = prefix + args
+        args.extend(["-p", str(self.port)])
+        args.extend(host_key_args(self.known_hosts))
         args.extend([
-            "-p", str(self.port),
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3",
             "-N",  # no command, just tunnel
         ])
         if self.proxy_command:
+            # Passed as one argv element; ssh parses it, no shell here.
             args.extend(["-o", "ProxyCommand=" + self.proxy_command])
         args.append("{}@{}".format(self.user, self.host))
         return args
@@ -68,8 +113,9 @@ class ReverseSSH:
             local_port = remote_port  # symmetric by default
 
         args = self._build_base_args()
-        # -R remote_port:localhost:local_port
-        args.insert(-1, "-R {}:localhost:{}".format(remote_port, local_port))
+        # -R remote_port:localhost:local_port, as separate argv items so
+        # no string is ever interpreted by a shell.
+        _insert_forward(args, "{}:localhost:{}".format(remote_port, local_port))
 
         self._proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL)
@@ -97,7 +143,7 @@ class ReverseSSH:
 
         args = self._build_base_args()
         for remote_port, local_port in forwards:
-            args.insert(-1, "-R {}:localhost:{}".format(remote_port, local_port))
+            _insert_forward(args, "{}:localhost:{}".format(remote_port, local_port))
 
         # Capture stderr so a failure can say why. A file is used rather
         # than a pipe because a pipe fills up and blocks.
@@ -133,17 +179,17 @@ class ReverseSSH:
         args = ["ssh"]
         if self.key:
             args.extend(["-i", self.key])
-        if self.password and shutil.which("sshpass"):
-            args = ["sshpass", "-p", self.password] + args
+        prefix = self._sshpass_prefix()
+        if prefix:
+            args = prefix + args
+        args.extend(["-p", str(self.port)])
+        args.extend(host_key_args(self.known_hosts))
         args.extend([
-            "-p", str(self.port),
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
             "-o", "ConnectTimeout=5",
             "-o", "BatchMode=yes",
             "{}@{}".format(self.user, self.host),
-            command,
+            command,  # a single argv item; ssh sends it as the remote command
         ])
         try:
             out = subprocess.run(args, capture_output=True, text=True,
@@ -166,7 +212,7 @@ class ReverseSSH:
         through the target's network.
         """
         args = self._build_base_args()
-        args.insert(-1, "-R {}:127.0.0.1:1080".format(remote_port))
+        _insert_forward(args, "{}:127.0.0.1:1080".format(remote_port))
 
         self._proc = subprocess.Popen(args, stdout=subprocess.DEVNULL,
                                        stderr=subprocess.DEVNULL)
@@ -189,6 +235,12 @@ class ReverseSSH:
                 self._proc.kill()
         self._proc = None
         self._tunnels = []
+        if self._password_file:
+            try:
+                os.unlink(self._password_file)
+            except OSError:
+                pass
+            self._password_file = None
         handle = getattr(self, "_log_handle", None)
         if handle is not None:
             try:
@@ -212,10 +264,9 @@ class ReverseSSH:
         args = ["ssh"]
         if self.key:
             args.extend(["-i", self.key])
+        args.extend(["-p", str(self.port)])
+        args.extend(host_key_args(self.known_hosts))
         args.extend([
-            "-p", str(self.port),
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
             "-o", "ConnectTimeout=5",
             "-o", "BatchMode=yes",

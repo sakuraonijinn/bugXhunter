@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+#include <math.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -19,6 +21,28 @@
 #define FRIDA_SERVER_PORT 27042
 #define TUNNEL_LISTEN_PORT 7080
 #define MAX_BUFFER 4096
+
+// Runtime overrides. --frida-path really changes the binary we exec, and
+// host-key checking is only weakened by an explicit insecure flag.
+static const char *g_frida_path = FRIDA_SERVER_PATH;
+static int g_insecure_ssh = 0;
+static int g_allow_insecure_raw_tunnel = 0;
+
+// Resolve the known_hosts path from config/env, expanding a leading '~'.
+static const char *known_hosts_file(void) {
+    const char *path = getenv("BUGXHUNTER_SSH_KNOWN_HOSTS");
+    if (!path || !*path) path = getenv("SSH_KNOWN_HOSTS");
+    static char buf[1024];
+    const char *home = getenv("HOME");
+    if (!path || !*path) {
+        snprintf(buf, sizeof(buf), "%s/.ssh/known_hosts", home ? home : "/data/local/tmp");
+    } else if (strncmp(path, "~/", 2) == 0) {
+        snprintf(buf, sizeof(buf), "%s/%s", home ? home : ".", path + 2);
+    } else {
+        snprintf(buf, sizeof(buf), "%s", path);
+    }
+    return buf;
+}
 
 // Adaptive policy loop - magnetometer monitoring via ASensorManager
 void adaptive_policy_loop() {
@@ -70,16 +94,26 @@ int establish_reverse_tunnel(const char* operator_host, int operator_port) {
         // Fork and exec SSH with reverse tunnel
         pid_t ssh_pid = fork();
         if (ssh_pid == 0) {
-            // Child: exec SSH
-            char port_str[16];
-            snprintf(port_str, sizeof(port_str), "%d", operator_port);
+            // Child: exec SSH. Host keys are checked against known_hosts;
+            // only --insecure-ssh disables that, and never by default.
             char tunnel_spec[64];
             snprintf(tunnel_spec, sizeof(tunnel_spec), "%d:localhost:%d", operator_port, TUNNEL_LISTEN_PORT);
-            
+            const char *kh_path = g_insecure_ssh ? "/dev/null" : known_hosts_file();
+            char kh_opt[1100];
+            snprintf(kh_opt, sizeof(kh_opt), "UserKnownHostsFile=%s", kh_path);
+            const char *check_opt = "StrictHostKeyChecking=yes";
+            if (g_insecure_ssh) {
+                check_opt = "StrictHostKeyChecking=no";
+            } else if (access(kh_path, R_OK) != 0) {
+                // First use: pin the key on this connection, then verify
+                // it on every later one. Never 'no'.
+                check_opt = "StrictHostKeyChecking=accept-new";
+            }
+
             execl("/system/bin/ssh", "ssh",
                   "-i", "/data/local/tmp/c2a_key",
-                  "-o", "StrictHostKeyChecking=no",
-                  "-o", "UserKnownHostsFile=/dev/null",
+                  "-o", kh_opt,
+                  "-o", check_opt,
                   "-o", "ServerAliveInterval=30",
                   "-o", "ServerAliveCountMax=3",
                   "-N", "-R", tunnel_spec,
@@ -104,40 +138,35 @@ int establish_reverse_tunnel(const char* operator_host, int operator_port) {
         }
     }
     
-    // Raw TCP fallback
-    printf("Using raw TCP tunnel\n");
+    // Raw TCP fallback. The old fixed DEADBEEF/EFBEADDE exchange was a
+    // public constant, not authentication: anyone who reached the port
+    // could pass it and issue control commands. It is removed entirely.
+    // A raw tunnel is unauthenticated, so it is available only after an
+    // explicit opt-in; the SSH tunnel remains the default path.
+    if (!g_allow_insecure_raw_tunnel) {
+        fprintf(stderr, "Raw TCP fallback is disabled (no authentication). "
+                        "Use SSH, or pass --insecure-raw-tunnel to accept the risk.\n");
+        return -1;
+    }
+    printf("WARNING: using unauthenticated raw TCP tunnel\n");
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         perror("socket");
         return -1;
     }
-    
+
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(operator_port);
     inet_pton(AF_INET, operator_host, &addr.sin_addr);
-    
+
     if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         perror("connect");
         close(sock);
         return -1;
     }
-    
-    // PSK handshake
-    unsigned char challenge[4] = {0xDE, 0xAD, 0xBE, 0xEF};
-    send(sock, challenge, 4, 0);
-    
-    unsigned char response[4];
-    recv(sock, response, 4, 0);
-    
-    unsigned char expected[4] = {0xEF, 0xBE, 0xAD, 0xDE};
-    if (memcmp(response, expected, 4) != 0) {
-        printf("PSK handshake failed\n");
-        close(sock);
-        return -1;
-    }
-    
+
     printf("Raw TCP reverse tunnel established to operator\n");
     return sock;
 }
@@ -146,8 +175,9 @@ int establish_reverse_tunnel(const char* operator_host, int operator_port) {
 pid_t launch_frida_server() {
     pid_t pid = fork();
     if (pid == 0) {
-        // Child process
-        execl(FRIDA_SERVER_PATH, "frida-server", "-l", "0.0.0.0:27042", NULL);
+        // Child process. Bind only to loopback: the reverse tunnel is
+        // the sole remote path, so frida-server needs no public listener.
+        execl(g_frida_path, "frida-server", "-l", "127.0.0.1:27042", NULL);
         perror("execl frida-server failed");
         exit(1);
     } else if (pid < 0) {
@@ -252,7 +282,15 @@ void main_loop(int tunnel_sock) {
                     send(tunnel_sock, "{\"status\":\"ok\"}", 13, 0);
                 } else if (strstr(cmd_str, "\"action\":\"STOP_FRIDA\"") || strstr(cmd_str, "\"action\": \"STOP_FRIDA\"")) {
                     printf("Command: STOP_FRIDA\n");
-                    system("pkill -x frida-server");
+                    /* No shell: system() is unnecessary for a fixed command. */
+                    pid_t pk = fork();
+                    if (pk == 0) {
+                        execlp("pkill", "pkill", "-x", "frida-server", (char *)NULL);
+                        _exit(127);
+                    } else if (pk > 0) {
+                        int st = 0;
+                        waitpid(pk, &st, 0);
+                    }
                     send(tunnel_sock, "{\"status\":\"ok\"}", 13, 0);
                 } else if (strstr(cmd_str, "\"action\":\"KILL\"") || strstr(cmd_str, "\"action\": \"KILL\"")) {
                     printf("Command: KILL\n");
@@ -296,13 +334,22 @@ int main(int argc, char* argv[]) {
         } else if (strcmp(argv[i], "--operator-port") == 0 && i + 1 < argc) {
             operator_port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--frida-path") == 0 && i + 1 < argc) {
-            setenv("FRIDA_SERVER_PATH", argv[++i], 1);
+            // Honor the argument directly instead of a compile-time macro.
+            g_frida_path = argv[++i];
+        } else if (strcmp(argv[i], "--insecure-ssh") == 0) {
+            g_insecure_ssh = 1;
+        } else if (strcmp(argv[i], "--insecure-raw-tunnel") == 0) {
+            g_allow_insecure_raw_tunnel = 1;
         }
     }
-    
+
     printf("BugXhunter Bootstrapper starting...\n");
     printf("Architecture: %s\n", sizeof(void*) == 8 ? "arm64" : "arm");
     printf("Operator: %s:%d\n", operator_host, operator_port);
+    printf("frida-server: %s (127.0.0.1:%d)\n", g_frida_path, FRIDA_SERVER_PORT);
+    if (g_insecure_ssh || g_allow_insecure_raw_tunnel) {
+        fprintf(stderr, "WARNING: insecure transport options were explicitly enabled\n");
+    }
     
     pid_t frida_pid = launch_frida_server();
     if (frida_pid < 0) {

@@ -62,8 +62,11 @@ class Fetcher:
     """HTTP client with a real timeout and a body cap."""
 
     def __init__(self, timeout=8.0, user_agent=DEFAULT_UA, max_body=MAX_BODY,
-                 follow_redirects=True, max_redirects=5, verify_tls=False,
+                 follow_redirects=True, max_redirects=5, verify_tls=True,
                  headers=None):
+        # Certificates are verified by default. Callers may opt out only
+        # by passing verify_tls=False from an explicit config flag
+        # (config.insecure_tls), never as an implicit default.
         self.timeout = timeout
         self.user_agent = user_agent
         self.max_body = max_body
@@ -77,22 +80,21 @@ class Fetcher:
     # ------------------------------------------------------------------
     def _build_opener(self):
         handlers = []
-        if not self.verify_tls:
+        if self.verify_tls:
+            # An explicit default context: hostname and chain are verified.
+            handlers.append(urllib.request.HTTPSHandler(
+                context=ssl.create_default_context()))
+        else:
+            # Only reached when a caller explicitly opted out (insecure_tls).
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         if not self.follow_redirects:
             handlers.append(_NoRedirect())
-        opener = urllib.request.build_opener(*handlers)
-        # No redirect handler when following is on, so urllib's default
-        # redirect handling applies.
-        if self.follow_redirects:
-            opener = urllib.request.build_opener()
-            if not self.verify_tls:
-                opener = urllib.request.build_opener(
-                    urllib.request.HTTPSHandler(context=ctx))
-        return opener
+        # When redirects are followed, urllib's default redirect handler is
+        # used. It keeps the HTTPSHandler above for every hop.
+        return urllib.request.build_opener(*handlers)
 
     def _decode(self, raw: bytes, encoding: str) -> str:
         if encoding == "gzip":

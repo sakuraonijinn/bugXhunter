@@ -10,6 +10,7 @@ authorised to test.
 
 import re
 
+from ..config import config as app_config
 from ..http import Fetcher
 
 # Debug / management endpoints that should never be public.
@@ -35,8 +36,11 @@ SET_COOKIE = re.compile(r"^Set-Cookie:\s*([^;]+)", re.IGNORECASE)
 class WebScanner:
     """Web-application posture scanner."""
 
-    def __init__(self, net=None):
-        self.net = net or Fetcher()
+    def __init__(self, net=None, config=None):
+        # TLS verification is on unless insecure_tls is explicitly set in
+        # config (or an explicitly configured Fetcher is injected).
+        cfg = config or app_config
+        self.net = net or Fetcher(verify_tls=not cfg.insecure_tls)
 
     def scan(self, base_url, tools=None, wordlist=None):
         """Run all web-posture checks against a base URL.

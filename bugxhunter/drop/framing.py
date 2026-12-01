@@ -10,12 +10,34 @@ import struct
 from dataclasses import dataclass
 from typing import Optional
 
-# Sync pattern: alternating long/short pulse durations (in ms) for clock recovery.
-PREAMBLE = [3, 1, 3, 1, 3, 1]
-POSTAMBLE = [1, 1, 1]
+# Sync patterns are expressed in BITS, not fixed millisecond pulses. The C
+# receiver samples one bit per WINDOW_SAMPLES window, so preamble/postamble
+# must occupy whole symbol windows. 0xA5 x6 = 48 bits (the receiver's preamble
+# skip); 0xFF x3 = 24 bits (its postamble marker, accepted by the C decoder).
+SYNC_BYTE = 0xA5
+POSTAMBLE_BYTE = 0xFF
+PREAMBLE_BITS = bytes([SYNC_BYTE]) * 6
+POSTAMBLE_BITS = bytes([POSTAMBLE_BYTE]) * 3
+
+
+def _bits_to_pulses(data: bytes, symbol_ms: float) -> list[float]:
+    """One pulse per bit: symbol_ms for 1, silence for 0."""
+    out: list[float] = []
+    for b in data:
+        for i in range(7, -1, -1):
+            out.append(symbol_ms if (b >> i) & 1 else 0.0)
+    return out
+
+
+# Exported for callers/tests that want the default-symbol pulse shapes.
+DEFAULT_SYMBOL_MS = 2.0
+PREAMBLE = _bits_to_pulses(PREAMBLE_BITS, DEFAULT_SYMBOL_MS)
+POSTAMBLE = _bits_to_pulses(POSTAMBLE_BITS, DEFAULT_SYMBOL_MS)
 
 VERSION = 1
-MAX_PAYLOAD_BYTES = 64  # a few hundred bits
+# A frame payload carries the v2 crypto blob: nonce(8) + ciphertext + tag(32).
+# It must fit 64 bytes, so the plaintext itself is at most 24 bytes.
+MAX_PAYLOAD_BYTES = 64
 
 
 def crc8(data: bytes, poly: int = 0x07, init: int = 0x00) -> int:
@@ -48,7 +70,10 @@ class Frame:
     drop_id: Optional[int]  # None means "no tag"
     payload: bytes
     crc: int = 0
-    crc_bits: int = 8
+    # The C receiver checks a CRC16. Keep the default aligned with the
+    # production format so a caller cannot silently emit an 8-bit CRC that
+    # no receiver will accept.
+    crc_bits: int = 16
 
     def __post_init__(self):
         if self.version < 0 or self.version > 255:
@@ -81,12 +106,22 @@ def encode_frame(frame: Frame) -> bytes:
     return header + frame.payload + crc_bytes
 
 
-def decode_frame(data: bytes, crc_bits: int = 8) -> Frame:
+def decode_frame(data: bytes, crc_bits: int = 16) -> Frame:
     """Decode a frame from a byte stream. Raises ValueError on bad CRC / truncation."""
     if len(data) < 5:
         raise ValueError("frame too short")
     version, tag_flag, drop_id = struct.unpack(">BBH", data[:4])
+    # Fail closed on formats this receiver does not understand, matching
+    # the checks in audio_receiver.c:decode_frame().
+    if version != 1:
+        raise ValueError(f"unsupported frame version: {version}")
+    if tag_flag > 1:
+        raise ValueError("invalid tag flag")
+    if tag_flag == 0 and drop_id != 0:
+        raise ValueError("untagged frame must have drop_id 0")
     (plen,) = struct.unpack(">B", data[4:5])
+    if plen > MAX_PAYLOAD_BYTES:
+        raise ValueError("declared payload length exceeds the frame limit")
     if len(data) < 5 + plen + (2 if crc_bits == 16 else 1):
         raise ValueError("truncated frame")
     payload = data[5:5 + plen]
@@ -105,27 +140,25 @@ def decode_frame(data: bytes, crc_bits: int = 8) -> Frame:
     return Frame(version=version, drop_id=did, payload=payload, crc=crc, crc_bits=crc_bits)
 
 
-def frame_to_pulses(frame_bytes: bytes, symbol_ms: float = 2.0) -> list[float]:
-    """Convert encoded frame bytes into OOK pulse durations (ms).
+def frame_to_pulses(frame_bytes: bytes, symbol_ms: float = DEFAULT_SYMBOL_MS) -> list[float]:
+    """Convert a frame into OOK pulse durations, one pulse per bit.
 
-    Each byte becomes 8 symbols; a '1' bit is a pulse of symbol_ms, a '0'
-    bit is silence (0 ms). Preamble/postamble are prepended/appended.
+    Preamble and postamble are bit patterns, so they use the same symbol
+    duration as the frame body. This is what makes the stream decodable by
+    the C receiver's one-bit-per-window demodulator.
     """
-    durations: list[float] = list(PREAMBLE)
-    for b in frame_bytes:
-        for i in range(7, -1, -1):
-            durations.append(symbol_ms if (b >> i) & 1 else 0.0)
-    durations.extend(POSTAMBLE)
-    return durations
+    return _bits_to_pulses(PREAMBLE_BITS + frame_bytes + POSTAMBLE_BITS, symbol_ms)
 
 
-def pulses_to_bytes(pulses: list[float], symbol_ms: float = 2.0,
+def pulses_to_bytes(pulses: list[float], symbol_ms: float = DEFAULT_SYMBOL_MS,
                     threshold: float = 0.5) -> bytes:
     """Demodulate OOK pulse durations back into bytes (best-effort)."""
-    # Strip preamble/postamble by length.
-    body = pulses[len(PREAMBLE):]
-    if len(body) >= len(POSTAMBLE):
-        body = body[:-len(POSTAMBLE)] if len(POSTAMBLE) else body
+    # Strip 48 preamble bits and 24 postamble bits (same counts as the C
+    # receiver), then decode one bit per remaining pulse.
+    body = pulses[len(PREAMBLE_BITS) * 8:]
+    tail = len(POSTAMBLE_BITS) * 8
+    if len(body) >= tail:
+        body = body[:-tail]
     out = bytearray()
     i = 0
     while i + 8 <= len(body):

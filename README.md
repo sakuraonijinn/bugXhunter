@@ -24,10 +24,30 @@ pip install uvicorn starlette aiohttp
 git clone https://github.com/bugtraqapps/bugxhunter
 cd bugxhunter
 cp config.example.json config.json   # edit with your token
-python3 -m bugxhunter.server --host 0.0.0.0 --port 7080 --token your-secret
+export AUTH_TOKEN=$(openssl rand -hex 16)   # a real secret, never a placeholder
+python3 -m bugxhunter.server                 # binds 127.0.0.1:7080 by default
 ```
 
-Then in the BugDeck Android app, configure the Device tab and Frida tab with the server URL and token.
+For remote access, add `--tls-cert cert.pem --tls-key key.pem`. The server
+refuses a plaintext bind on a non-loopback address unless `--insecure` is
+passed explicitly. Then in the BugDeck Android app, configure the Device tab
+and Frida tab with the server URL and token.
+
+## Security posture
+
+The defaults are deliberately fail-closed:
+
+- **Loopback bind** — the server listens on `127.0.0.1` only. TLS is enabled by supplying both `--tls-cert` and `--tls-key`; a partial configuration or a plaintext non-loopback bind is a startup error unless `--insecure` is explicit.
+- **Authentication** — every non-`/health` request requires the `X-Auth-Token` header, compared in constant time with `hmac.compare_digest`. Placeholder tokens are rejected at startup, an empty token means *no* access, and tokens are never accepted in a query string (where they would land in logs and `Referer` headers).
+- **Rate limiting** — a per-IP sliding window (`rate_limit_per_minute`, default 60/minute) caps authenticated requests. Forwarded headers are ignored so the limit cannot be spoofed.
+- **CORS** — no wildcard origins. Cross-origin browser access is possible only for exact origins in `allowed_origins`; by default CORS is off.
+- **Hidden control endpoint** — `/frida/control` is registered only when `enable_frida_control` is explicitly true, and then accepts only the named actions `START_FRIDA`, `STOP_FRIDA` and `STATUS`.
+- **SSH host keys** — every SSH/scp path uses a `known_hosts` file with `StrictHostKeyChecking=yes` (or `accept-new` on first use). `StrictHostKeyChecking=no` and `UserKnownHostsFile=/dev/null` are not defaults; they exist only behind explicit insecure flags.
+- **Drop channel** — the PSK has no compiled-in default (set `DROP_PSK`, `DROP_PSK_FILE`, or `drop_psk_file`), and the wire format is v2: a full 32-byte HMAC-SHA256 tag with a CSPRNG nonce. The old truncated 8-byte tag was forgeable and is no longer accepted; all drop endpoints must be upgraded together. Multi-frame drops end with two manifest frames and are published only after the whole assembled file matches its SHA-256; a partial or tampered transfer never becomes executable.
+- **Secret handling** — setup scripts write tokens and PSKs to mode-`0600` files and never echo or pass them in argv. The audio transmitter and native drop agent read the PSK from a file (`--psk-file` / `BUGXHUNTER_DROP_PSK_FILE`); passwords for `sshpass` come from a temporary `0600` file.
+- **Downloads** — `c/bootstrapper/download.c` verifies TLS certificates and hostnames by default, reads the auth token from a protected file, hashes only the response body, and publishes the file only when its SHA-256 matches. Plain HTTP is refused except for loopback with `--insecure-http`; use `--tls-ca` on hosts without a system CA bundle.
+- **Scanners** — outbound TLS certificates are verified by default. Disabling verification requires an explicit `insecure_tls` config flag.
+- **Gadget builds** — downloaded Gadget binaries are checked against configured SHA-256 expectations before injection, and signing never uses a fixed password: supply one explicitly or a random one is generated and reported.
 
 ## Architecture
 
@@ -69,7 +89,12 @@ Then in the BugDeck Android app, configure the Device tab and Frida tab with the
 | GET | `/frida/devices` | yes | List devices |
 | GET | `/frida/processes` | yes | List processes |
 | POST | `/frida/script` | yes | Execute script |
-| GET | `/frida/page` | yes | Frida web UI |
+| GET | `/frida/page` | yes | Frida web UI (the Android app sends the token as a header; the page uses it for its own API calls) |
+| POST | `/drop/receive` | yes | Store a drop after full 32-byte HMAC verification |
+
+`/health` is the only public route. `/bugSteps` (the field guide) and
+`/frida/control` are hidden: the latter exists only when
+`enable_frida_control` is set and accepts a small named action allowlist.
 
 ## Working against a remote target
 
@@ -89,10 +114,29 @@ The target never needs an inbound port. It dials the operator, and the
 operator's `27042` is forwarded to the target's Frida server, so
 `FridaClient` reaches the target transparently through `127.0.0.1`.
 
+The SSH connection verifies the operator's host key against your
+`known_hosts` file (configured with `ssh_known_hosts` or the
+`BUGXHUNTER_SSH_KNOWN_HOSTS` environment variable). A first connection pins
+the key with `accept-new`; later connections fail on a changed key. If you
+must bypass this, it is an explicit per-tool insecure flag, never a default.
+
 Two forwards are carried by a single SSH process: `7080` for the server
 API and `27042` for Frida. Starting `frida-server` happens *on the
 target* over SSH — spawning it locally is the one move that looks right
 and silently does nothing.
+
+The native bootstrapper fetches `frida-server` from the operator without
+putting the token in argv:
+
+```bash
+download operator.example 7080 ./auth_token.txt <expected-sha256> --tls-ca ./ca.pem
+# loopback lab only: append --insecure-http
+```
+
+It verifies the certificate/hostname, requires HTTP 200 and a matching
+body length, hashes the body (not headers), and renames the temporary
+file into place only after the digest matches. `auth_token.txt` and
+`config.json` should be mode `0600`.
 
 ## Local privileges (root / Shizuku)
 
@@ -193,7 +237,8 @@ Then point the Frida client at the target and start the server:
 
 ```bash
 export AUTH_TOKEN=your-token
-python3 -m bugxhunter.server --host 0.0.0.0 --port 7080 --frida-host 10.0.0.42
+python3 -m bugxhunter.server --tls-cert cert.pem --tls-key key.pem \
+  --frida-host 10.0.0.42
 ```
 
 | | Native Android / Termux | PRoot VM |
@@ -277,7 +322,18 @@ The client is **stdlib-only** — no third-party imports anywhere in `bugxhunter
 xbug drop --host 10.0.0.42 --user operator --key ~/.ssh/id_ed25519
 ```
 
-That builds a 56K tarball of the whole package, pushes it over `scp`, unpacks it, and **verifies the hook library's content hash on the far side matches the local one** — so you know the scripts on the device are the scripts you reviewed.
+That builds a 56K tarball of the whole package, pushes it over `scp`, unpacks it, and **verifies the hook library's content hash on the far side matches the local one** — so you know the scripts on the device are the scripts you reviewed. The `scp`/`ssh` destination is passed as an argv element (quoted for the remote shell, never interpreted locally), and the operator's host key is checked against `known_hosts`.
+
+Drops use v2 framing: `nonce(8) || ciphertext || HMAC-SHA256(32)`. Both ends must run the v2 code — the old truncated 8-byte tag is rejected. Configure the shared secret with `DROP_PSK`, `DROP_PSK_FILE`, or `drop_psk_file`; there is no usable default. Setup scripts store it in a mode-`0600` file, so prefer a path over putting the secret on the command line:
+
+```bash
+export BUGXHUNTER_DROP_PSK_FILE="$PWD/drop_psk.txt"
+python3 -m bugxhunter.client.drop_audio --elf c/bootstrapper/bootstrapper.elf \
+  --psk-file "$BUGXHUNTER_DROP_PSK_FILE"
+# native agent: xbug-drop -host operator.example -psk-file ./drop_psk.txt
+```
+
+Each ELF chunk is at most 24 plaintext bytes. After the chunks, the sender emits two manifest frames (total length + first 16 digest bytes, then the last 16 digest bytes). The receiver assembles the chunk sequence into a `.part` file and renames it to the output path only when SHA-256 of the whole file matches the manifest. Out-of-order chunks are ignored, so replaying an old frame cannot truncate a newer payload.
 
 ```bash
 # on the target
@@ -332,6 +388,8 @@ xbug gadget install gadget-signed.apk --forward
 ```
 
 The pipeline is real: `apktool` decodes the APK, the gadget is downloaded and decompressed into `lib/<abi>/`, the manifest is patched to point at the gadget's config, `apktool` rebuilds, `zipalign` aligns, and the result is signed — v2/v3 with `apksigner`, or v1 with `jarsigner` as a fallback, with a warning that v1 may be refused.
+
+Before a gadget is injected, its SHA-256 is checked against `gadget_expected_sha256` in `config.json` (either a `{abi: hexdigest}` map or a path to a hash file). Downloads with no expectation, or with a mismatched hash, are refused. No fixed keystore password is used: pass one explicitly, or let the tool generate a random one and report it in the result so you can re-sign later.
 
 **On an arm host, pass your own `aapt2`:** `--aapt /path/to/aapt2`. apktool ships an x86_64 `aapt2`, which cannot run on a phone or an arm workstation, and the rebuild fails with a bare "No such file or directory". The CI job for this pipeline runs on x86_64, where apktool's own binary works.
 
