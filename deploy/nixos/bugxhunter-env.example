@@ -1,0 +1,10 @@
+# /etc/bugxhunter/env - mode 0600, owner root:root
+# Generate: openssl rand -hex 16
+BUGXHUNTER_AUTH_TOKEN=replace-with-real-random-token
+
+# Optional direct-TLS mode (instead of cloudflared/Caddy/nginx in front):
+# BUGXHUNTER_TLS_CERT=/etc/bugxhunter/fullchain.pem
+# BUGXHUNTER_TLS_KEY=/etc/bugxhunter/privkey.pem
+
+# Lab-only plaintext on non-loopback; do not use on a real network.
+# BUGXHUNTER_INSECURE=1
